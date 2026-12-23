@@ -19,19 +19,13 @@ import {
 } from "reactstrap";
 import { RootState } from "../../../Redux/Store";
 
-// Simple in-app API client (superadmin only): pick a method and target,
-// type an endpoint and a JSON body, send, and inspect the response.
-// Requests go through the app's existing Next.js proxies (see next.config.mjs),
-// so "/b2b/account-balance" with target "Backend" calls the swiftnet backend.
+// Simple in-app API client (superadmin only): enter any URL, a method, an
+// optional JSON body and headers, send, and inspect the response.
+// Requests are relayed by /api-client-proxy on the server so they aren't
+// blocked by the browser's cross-site (CORS) rules.
 
 type Method = "POST" | "GET" | "PUT" | "PATCH" | "DELETE";
-type Target = "backend" | "microservice" | "url";
-
-const TARGETS: Record<Target, { label: string; prefix: string; placeholder: string }> = {
-  backend: { label: "Backend (/backend)", prefix: "/backend", placeholder: "/b2b/account-balance" },
-  microservice: { label: "Microservice (/microservice)", prefix: "/microservice", placeholder: "/api/near-expiry" },
-  url: { label: "Full URL", prefix: "", placeholder: "https://example.com/api/endpoint" },
-};
+const METHODS: Method[] = ["POST", "GET", "PUT", "PATCH", "DELETE"];
 
 interface ApiResponse {
   status: number;
@@ -39,6 +33,7 @@ interface ApiResponse {
   durationMs: number;
   body: string;
   isJson: boolean;
+  truncated: boolean;
 }
 
 // The last SENT request is kept in localStorage and restored when the page
@@ -48,10 +43,9 @@ const STORAGE_KEY = "swiftnet_api_client_last_request";
 
 interface SavedRequest {
   method: Method;
-  target: Target;
-  endpoint: string;
+  url: string;
   body: string;
-  sendToken: boolean;
+  headers: string;
 }
 
 const loadSavedRequest = (): Partial<SavedRequest> | null => {
@@ -71,13 +65,6 @@ const saveRequest = (request: SavedRequest) => {
   }
 };
 
-const buildUrl = (target: Target, endpoint: string) => {
-  const trimmed = endpoint.trim();
-  if (target === "url") return trimmed;
-  const path = trimmed.startsWith("/") ? trimmed : `/${trimmed}`;
-  return `${TARGETS[target].prefix}${path}`;
-};
-
 const statusColor = (status: number) => {
   if (status >= 200 && status < 300) return "success";
   if (status >= 300 && status < 400) return "info";
@@ -85,15 +72,16 @@ const statusColor = (status: number) => {
   return "danger";
 };
 
+const monoStyle = { fontFamily: "monospace", fontSize: 13 };
+
 const ApiClientPage: React.FC = () => {
   const user = useSelector((state: RootState) => state.user);
   const isAuthorized = user.user_type === "superadmin";
 
   const [method, setMethod] = useState<Method>("POST");
-  const [target, setTarget] = useState<Target>("backend");
-  const [endpoint, setEndpoint] = useState<string>("");
+  const [url, setUrl] = useState<string>("");
   const [body, setBody] = useState<string>("{\n  \n}");
-  const [sendToken, setSendToken] = useState<boolean>(true);
+  const [headers, setHeaders] = useState<string>("");
 
   const [loading, setLoading] = useState<boolean>(false);
   const [error, setError] = useState<string | null>(null);
@@ -103,21 +91,20 @@ const ApiClientPage: React.FC = () => {
   useEffect(() => {
     const saved = loadSavedRequest();
     if (!saved) return;
-    if (saved.method && ["POST", "GET", "PUT", "PATCH", "DELETE"].includes(saved.method)) setMethod(saved.method);
-    if (saved.target && saved.target in TARGETS) setTarget(saved.target);
-    if (typeof saved.endpoint === "string") setEndpoint(saved.endpoint);
+    if (saved.method && METHODS.includes(saved.method)) setMethod(saved.method);
+    if (typeof saved.url === "string") setUrl(saved.url);
     if (typeof saved.body === "string") setBody(saved.body);
-    if (typeof saved.sendToken === "boolean") setSendToken(saved.sendToken);
+    if (typeof saved.headers === "string") setHeaders(saved.headers);
   }, []);
 
   const methodHasBody = method !== "GET" && method !== "DELETE";
 
-  const formatBody = () => {
+  const formatJson = (value: string, setValue: (v: string) => void, label: string) => {
     try {
-      setBody(JSON.stringify(JSON.parse(body), null, 2));
+      setValue(JSON.stringify(JSON.parse(value), null, 2));
       setError(null);
     } catch {
-      setError("Request body is not valid JSON.");
+      setError(`${label} is not valid JSON.`);
     }
   };
 
@@ -126,12 +113,12 @@ const ApiClientPage: React.FC = () => {
     setError(null);
     setResponse(null);
 
-    if (!endpoint.trim()) {
-      setError("Please enter an endpoint.");
+    if (!/^https?:\/\/\S+$/i.test(url.trim())) {
+      setError("Enter a full URL starting with http:// or https://");
       return;
     }
 
-    // Validate the body up front so typos don't get sent to the server.
+    // Validate body and headers up front so typos don't get sent.
     let payload: string | undefined;
     if (methodHasBody && body.trim()) {
       try {
@@ -142,41 +129,57 @@ const ApiClientPage: React.FC = () => {
       }
     }
 
-    const headers: Record<string, string> = { Accept: "application/json" };
-    if (payload !== undefined) headers["Content-Type"] = "application/json";
-    if (sendToken) {
-      const accessToken = Cookies.get("accessToken") || localStorage.getItem("accessToken");
-      if (accessToken) headers.Authorization = `Bearer ${accessToken}`;
+    let headerObject: Record<string, string> = {};
+    if (headers.trim()) {
+      try {
+        const parsed = JSON.parse(headers);
+        if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) throw new Error();
+        headerObject = Object.fromEntries(Object.entries(parsed).map(([k, v]) => [k, String(v)]));
+      } catch {
+        setError('Headers must be a JSON object, e.g. {"Authorization": "Bearer ..."}');
+        return;
+      }
     }
 
     // Persist exactly what is being sent, replacing the previous request.
-    saveRequest({ method, target, endpoint, body, sendToken });
+    saveRequest({ method, url, body, headers });
 
     setLoading(true);
-    const started = performance.now();
-
     try {
-      const res = await fetch(buildUrl(target, endpoint), { method, headers, body: payload });
-      const text = await res.text();
+      const accessToken = Cookies.get("accessToken") || localStorage.getItem("accessToken");
+      const res = await fetch("/api-client-proxy", {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${accessToken}`,
+        },
+        body: JSON.stringify({ method, url: url.trim(), body: payload, headers: headerObject }),
+      });
+      const data = await res.json().catch(() => null);
 
-      let pretty = text;
+      if (!res.ok || !data || data.error) {
+        setError(data?.error || `Relay failed with status ${res.status}`);
+        return;
+      }
+
+      let pretty = data.body as string;
       let isJson = false;
       try {
-        pretty = JSON.stringify(JSON.parse(text), null, 2);
+        pretty = JSON.stringify(JSON.parse(data.body), null, 2);
         isJson = true;
       } catch {
         // Not JSON - show as plain text.
       }
 
       setResponse({
-        status: res.status,
-        statusText: res.statusText,
-        durationMs: Math.round(performance.now() - started),
+        status: data.status,
+        statusText: data.statusText,
+        durationMs: data.durationMs,
         body: pretty,
         isJson,
+        truncated: Boolean(data.truncated),
       });
     } catch (err: any) {
-      // Network failure, CORS block (Full URL targets), etc.
       setError(`Request failed: ${err?.message || "network error"}`);
     } finally {
       setLoading(false);
@@ -202,7 +205,7 @@ const ApiClientPage: React.FC = () => {
               <h5 className="mb-3">Request</h5>
               <Form onSubmit={handleSend}>
                 <Row>
-                  <Col sm="4">
+                  <Col sm="3">
                     <FormGroup>
                       <Label for="method">Method</Label>
                       <Input
@@ -211,45 +214,26 @@ const ApiClientPage: React.FC = () => {
                         value={method}
                         onChange={(e) => setMethod(e.target.value as Method)}
                       >
-                        {(["POST", "GET", "PUT", "PATCH", "DELETE"] as Method[]).map((m) => (
+                        {METHODS.map((m) => (
                           <option key={m} value={m}>{m}</option>
                         ))}
                       </Input>
                     </FormGroup>
                   </Col>
-                  <Col sm="8">
+                  <Col sm="9">
                     <FormGroup>
-                      <Label for="target">Target</Label>
+                      <Label for="url">Endpoint URL</Label>
                       <Input
-                        id="target"
-                        type="select"
-                        value={target}
-                        onChange={(e) => setTarget(e.target.value as Target)}
-                      >
-                        {(Object.keys(TARGETS) as Target[]).map((t) => (
-                          <option key={t} value={t}>{TARGETS[t].label}</option>
-                        ))}
-                      </Input>
+                        id="url"
+                        type="text"
+                        placeholder="https://example.com/api/endpoint"
+                        value={url}
+                        onChange={(e) => setUrl(e.target.value)}
+                        style={monoStyle}
+                      />
                     </FormGroup>
                   </Col>
                 </Row>
-
-                <FormGroup>
-                  <Label for="endpoint">Endpoint</Label>
-                  <Input
-                    id="endpoint"
-                    type="text"
-                    placeholder={TARGETS[target].placeholder}
-                    value={endpoint}
-                    onChange={(e) => setEndpoint(e.target.value)}
-                    style={{ fontFamily: "monospace" }}
-                  />
-                  {endpoint.trim() && (
-                    <small className="text-muted">
-                      Will call: <code>{buildUrl(target, endpoint)}</code>
-                    </small>
-                  )}
-                </FormGroup>
 
                 <FormGroup>
                   <div className="d-flex justify-content-between align-items-center">
@@ -259,7 +243,7 @@ const ApiClientPage: React.FC = () => {
                       color="link"
                       size="sm"
                       className="p-0"
-                      onClick={formatBody}
+                      onClick={() => formatJson(body, setBody, "Request body")}
                       disabled={!methodHasBody}
                     >
                       Format JSON
@@ -273,20 +257,23 @@ const ApiClientPage: React.FC = () => {
                     onChange={(e) => setBody(e.target.value)}
                     disabled={!methodHasBody}
                     placeholder={methodHasBody ? "" : `${method} requests are sent without a body`}
-                    style={{ fontFamily: "monospace", fontSize: 13 }}
+                    style={monoStyle}
                   />
                 </FormGroup>
 
-                <FormGroup check className="mb-3">
-                  <Input
-                    id="sendToken"
-                    type="checkbox"
-                    checked={sendToken}
-                    onChange={(e) => setSendToken(e.target.checked)}
-                  />
-                  <Label check for="sendToken">
-                    Send my login token (Authorization: Bearer ...)
+                <FormGroup>
+                  <Label for="headers" className="mb-1">
+                    Headers (optional, JSON)
                   </Label>
+                  <Input
+                    id="headers"
+                    type="textarea"
+                    rows={3}
+                    value={headers}
+                    onChange={(e) => setHeaders(e.target.value)}
+                    placeholder='{"Authorization": "Bearer ..."}'
+                    style={monoStyle}
+                  />
                 </FormGroup>
 
                 <Button color="primary" type="submit" disabled={loading}>
@@ -343,7 +330,10 @@ const ApiClientPage: React.FC = () => {
                     {response.body || "(empty response body)"}
                   </pre>
                   {!response.isJson && response.body && (
-                    <small className="text-muted">Response is not JSON - shown as plain text.</small>
+                    <small className="text-muted d-block">Response is not JSON - shown as plain text.</small>
+                  )}
+                  {response.truncated && (
+                    <small className="text-muted d-block">Response was very large and has been cut off.</small>
                   )}
                 </>
               )}
